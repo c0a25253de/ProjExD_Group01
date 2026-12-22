@@ -186,29 +186,164 @@ class Beam(pg.sprite.Sprite):
     """
     ビームに関するクラス
     """
-    def __init__(self, bird: Bird):
+    spread_step = 10  # 拡散ビームの隣り合うビーム同士の角度[度]
+
+    def __init__(self, bird: Bird, angle0: float = 0):
         """
         ビーム画像Surfaceを生成する
-        引数 bird：ビームを放つこうかとん
+        引数1 bird：ビームを放つこうかとん
+        引数2 angle0：こうかとんの向きからずらす角度[度]（拡散用，デフォルト0）
         """
         super().__init__()
         self.vx, self.vy = bird.dire
-        angle = math.degrees(math.atan2(-self.vy, self.vx))
+        angle = math.degrees(math.atan2(-self.vy, self.vx)) + angle0
         self.image = pg.transform.rotozoom(pg.image.load("fig/beam.png"), angle, 0.5)
         self.vx = math.cos(math.radians(angle))
         self.vy = -math.sin(math.radians(angle))
         self.rect = self.image.get_rect()
         self.rect.centery = bird.rect.centery+bird.rect.height*self.vy
         self.rect.centerx = bird.rect.centerx+bird.rect.width*self.vx
+        self.x, self.y = float(self.rect.centerx), float(self.rect.centery)  # 小数の移動量を蓄積するための正確な座標
         self.speed = 10
+
+    @classmethod
+    def gen_spread(cls, bird: Bird, level: int) -> list["Beam"]:
+        """
+        こうかとんの向きを中心に，扇状に拡散するビームを生成する
+        強化段階が1上がるごとに左右に1本ずつ増える（0：1本，1：3本，…，5：11本）
+        引数1 bird：ビームを放つこうかとん
+        引数2 level：ビーム追加（multi）の強化段階
+        戻り値：Beamインスタンスのリスト
+        """
+        return [cls(bird, cls.spread_step*i) for i in range(-level, level+1)]
 
     def update(self):
         """
         ビームを速度ベクトルself.vx, self.vyに基づき移動させる
         """
-        self.rect.move_ip(self.speed*self.vx, self.speed*self.vy)
+        # Rectは整数しか扱えず拡散の角度がずれるため，小数の座標で移動させる
+        self.x += self.speed*self.vx
+        self.y += self.speed*self.vy
+        self.rect.center = round(self.x), round(self.y)
         if check_bound(self.rect) != (True, True):
             self.kill()
+
+
+class FunnelBeam(pg.sprite.Sprite):
+    """
+    ファンネルが発射する自動追尾・誘導ビームに関するクラス
+    既存のbeamsグループに追加できるようSpriteとして定義
+    """
+    def __init__(self, start_pos: tuple[int, int], target_rect: pg.Rect):
+        """
+        ファンネルのビームを生成する
+        引数1 start_pos：発射位置（ファンネルの中心座標）
+        引数2 target_rect：狙う対象（敵機または爆弾）のRect
+        """
+        super().__init__()
+        dummy_rect = pg.Rect(0, 0, 1, 1)
+        dummy_rect.center = start_pos
+        self.vx, self.vy = calc_orientation(dummy_rect, target_rect)
+        angle = math.degrees(math.atan2(-self.vy, self.vx))
+        self.image = pg.transform.rotozoom(pg.image.load("fig/beam.png"), angle, 0.35)
+        self.rect = self.image.get_rect(center=start_pos)
+        self.speed = 12
+
+    def update(self):
+        """
+        ビームを速度ベクトルself.vx, self.vyに基づき移動させる
+        """
+        self.rect.move_ip(self.speed * self.vx, self.speed * self.vy)
+        if check_bound(self.rect) != (True, True):
+            self.kill()
+
+
+class Funnel(pg.sprite.Sprite):
+    """
+    こうかとんの周りを回転し，自動で近くの敵機や爆弾を攻撃するファンネルクラス
+    """
+    radius = 70  # こうかとんからの距離（回転半径）
+    angular_speed = 0.05  # 回転速度[ラジアン/フレーム]
+
+    def __init__(self, index: int):
+        """
+        ファンネルSurfaceを生成する
+        引数 index：ファンネルの通し番号（等間隔に配置するために使用）
+        """
+        super().__init__()
+        self.index = index
+        self.image = pg.Surface((24, 24), pg.SRCALPHA)
+        # ファンネルの描画（青い外枠と水色のコア）
+        pg.draw.circle(self.image, (0, 200, 255), (12, 12), 10)
+        pg.draw.circle(self.image, (255, 255, 255), (12, 12), 5)
+        pg.draw.circle(self.image, (0, 100, 255), (12, 12), 11, 2)
+        self.rect = self.image.get_rect()
+        self.fire_timer = 0  # 発射間隔計測用タイマー
+
+    def update(
+        self,
+        bird: Bird,
+        total: int,
+        tmr: int,
+        level: int,
+        emys: pg.sprite.Group,
+        bombs: pg.sprite.Group,
+        beams: pg.sprite.Group,
+    ):
+        """
+        こうかとんの周囲を回転させ，一定間隔で一番近い敵機（または爆弾）へビームを発射する
+        引数1 bird：追従対象のこうかとん
+        引数2 total：現在のファンネルの総数
+        引数3 tmr：経過フレーム数
+        引数4 level：ファンネル強化レベル（1〜5）
+        引数5 emys：敵機のGroup
+        引数6 bombs：爆弾のGroup
+        引数7 beams：ビームのGroup（当たり判定を既存処理と共有するためここに追加）
+        """
+        # 1. こうかとんの周囲を等間隔で回転する
+        base_angle = tmr * __class__.angular_speed
+        angle = base_angle + (2 * math.pi * self.index / max(1, total))
+        cx = bird.rect.centerx + __class__.radius * math.cos(angle)
+        cy = bird.rect.centery + __class__.radius * math.sin(angle)
+        self.rect.center = (round(cx), round(cy))
+
+        # 2. レベルに応じた発射間隔で攻撃（Lv1: 90フレーム 〜 Lv5: 40フレーム）
+        interval = max(40, 100 - level * 12)
+        self.fire_timer += 1
+        if self.fire_timer >= interval:
+            target = self.find_nearest_target(emys, bombs)
+            if target is not None:
+                self.fire_timer = 0
+                beams.add(FunnelBeam(self.rect.center, target.rect))
+
+    def find_nearest_target(
+        self,
+        emys: pg.sprite.Group,
+        bombs: pg.sprite.Group,
+    ) -> pg.sprite.Sprite | None:
+        """
+        ファンネルから一番近い敵機（敵がいなければ一番近い爆弾）を返す
+        """
+        candidates = emys.sprites() if len(emys) > 0 else bombs.sprites()
+        if not candidates:
+            return None
+        fx, fy = self.rect.center
+        return min(
+            candidates,
+            key=lambda obj: math.hypot(obj.rect.centerx - fx, obj.rect.centery - fy),
+        )
+
+
+def sync_funnels(funnels: pg.sprite.Group, target_count: int):
+    """
+    レベルに応じた数になるようにファンネルのGroupを調整する
+    引数1 funnels：ファンネルのGroup
+    引数2 target_count：目標のファンネル数（レベル）
+    """
+    current = len(funnels)
+    if current < target_count:
+        for i in range(current, target_count):
+            funnels.add(Funnel(i))
 
 
 class Explosion(pg.sprite.Sprite):
@@ -264,6 +399,7 @@ class RandomAttack(pg.sprite.Sprite):
         self.life -= 1
         if self.life < 0:
             self.kill()
+
 
 class Enemy(pg.sprite.Sprite):
     """
@@ -371,7 +507,7 @@ class Life:
             (
                 16 * math.sin(t / 100) ** 3 + 20,
                 -(13 * math.cos(t / 100) - 5 * math.cos(2 * t / 100)
-                  - 2 * math.cos(3 * t / 100) - math.cos(4 * t / 100)) + 20
+- 2 * math.cos(3 * t / 100) - math.cos(4 * t / 100)) + 20
             )
             for t in range(0, 628)
         ]
@@ -420,8 +556,8 @@ class LevelUp:
     # 強化の一覧（key, 表示名, 説明）：担当者が決まったら名前と説明を書き換えること
     upgrade_info = [
         ("rapid", "連射強化", "ビームの連射速度が上がる"),
-        ("multi", "ビーム追加", "一度に撃てるビームが増える"),
-        ("power", "ビーム強化", "ビームが大きく・強くなる"),
+        ("multi", "拡散ビーム", "ビームが扇状に広がる"),
+        ("power", "ファンネル追加", "周囲を回る自動攻撃機が増える"),
         ("speed", "移動速度", "こうかとんの移動が速くなる"),
         ("life", "ライフ強化", "ライフが回復・増加する"),
         ("guard", "防御強化", "爆弾から身を守る"),
@@ -525,7 +661,7 @@ class LevelUp:
 def main():
     pg.display.set_caption("こうかとんサバイバー")
     screen = pg.display.set_mode((WIDTH, HEIGHT))
-    bg_img = pg.image.load("fig/pg_bg.jpg")
+    bg_img = pg.image.load("fig/bg_city.png")  # 真上から見下ろした街の背景
     score = Score()
     life = Life(3)
     levelup = LevelUp()
@@ -533,6 +669,7 @@ def main():
     bird = Bird(3, (WIDTH//2, HEIGHT//2))
     bombs = pg.sprite.Group()
     beams = pg.sprite.Group()
+    funnels = pg.sprite.Group()
     exps = pg.sprite.Group()
     emys = pg.sprite.Group()
     rand_atks = pg.sprite.Group()
@@ -559,7 +696,7 @@ def main():
             if event.type == pg.QUIT:
                 return 0
             if event.type == pg.KEYDOWN and event.key == pg.K_SPACE:
-                beams.add(Beam(bird))
+                beams.add(Beam.gen_spread(bird, levelup.get_level("multi")))
         screen.blit(bg_img, [0, 0])
 
         # スコアに応じた間隔・数で，画面の端から敵機を出現させる
@@ -576,11 +713,11 @@ def main():
                 # 敵機が停止状態のとき，intervalに応じて弾幕攻撃
                 bombs.add(emy.gen_barrage(bird))
         if tmr > 0 and tmr % 500 == 0 and len(emys) > 0:
-            target_emy = random.choice(emys.sprites())  
-            rand_atks.add(RandomAttack(target_emy))     
-            exps.add(Explosion(target_emy, 100))      
-            target_emy.kill()                           
-            score.value += 10                           
+            target_emy = random.choice(emys.sprites())
+            rand_atks.add(RandomAttack(target_emy))
+            exps.add(Explosion(target_emy, 100))
+            target_emy.kill()
+            score.value += 10
 
         for emy in pg.sprite.groupcollide(emys, beams, True, True).keys():  # ビームと衝突した敵機リスト
             exps.add(Explosion(emy, 100))  # 爆発エフェクト
@@ -603,6 +740,10 @@ def main():
                 return
 
         bird.update(key_lst, screen)
+        funnel_level = levelup.get_level("power")
+        sync_funnels(funnels, funnel_level)
+        funnels.update(bird, funnel_level, tmr, funnel_level, emys, bombs, beams)
+        funnels.draw(screen)
         beams.update()
         beams.draw(screen)
         emys.update()
@@ -611,8 +752,8 @@ def main():
         bombs.draw(screen)
         exps.update()
         exps.draw(screen)
-        rand_atks.update()       
-        rand_atks.draw(screen)   
+        rand_atks.update()
+        rand_atks.draw(screen)
         score.update(screen)
         life.update(screen)
         levelup.draw_status(screen, score.value)
