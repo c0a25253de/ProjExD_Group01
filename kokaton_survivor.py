@@ -8,6 +8,7 @@ import pygame as pg
 
 WIDTH = 1100  # ゲームウィンドウの幅
 HEIGHT = 650  # ゲームウィンドウの高さ
+JP_FONT = "msgothic,meiryo,yugothic,hgp創英角ﾎﾟｯﾌﾟ体"  # 日本語表示に使うフォント（先頭から順に探す）
 CROWD_NUM = 8  # 敵機がこの数以上集まると，こうかとんを円状に囲む
 RING_RADIUS = 250  # 円状に囲むときの半径
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
@@ -384,12 +385,150 @@ class Life:
             screen.blit(self.image, self.rect)
 
 
+class Upgrade:
+    """
+    強化1種類分の情報（名前・説明・現在の強化段階）を持つクラス
+    """
+    max_level = 5  # 強化段階の上限
+
+    def __init__(self, key: str, name: str, desc: str):
+        """
+        引数1 key：プログラム内で強化を区別するための名前（英字）
+        引数2 name：画面に表示する強化の名前
+        引数3 desc：画面に表示する強化の説明
+        """
+        self.key = key
+        self.name = name
+        self.desc = desc
+        self.level = 0  # 現在の強化段階（0：未強化）
+
+    def is_max(self) -> bool:
+        """
+        強化段階が上限に達しているかを返す
+        """
+        return self.level >= __class__.max_level
+
+
+class LevelUp:
+    """
+    スコアに応じたレベルアップと，強化の選択画面を管理するクラス
+    ・スコアが next_score 以上になるとレベルアップし，ゲームを一時停止して選択画面を表示する
+    ・6種類の強化からランダムに3つを表示し，1，2，3キーで1つ選ぶ
+    ・選んだ強化の段階が1上がる（最大5段階）
+    各強化の効果は，get_level(key) で強化段階を取得して，それぞれの担当者が実装する
+    """
+    # 強化の一覧（key, 表示名, 説明）：担当者が決まったら名前と説明を書き換えること
+    upgrade_info = [
+        ("rapid", "連射強化", "ビームの連射速度が上がる"),
+        ("multi", "ビーム追加", "一度に撃てるビームが増える"),
+        ("power", "ビーム強化", "ビームが大きく・強くなる"),
+        ("speed", "移動速度", "こうかとんの移動が速くなる"),
+        ("life", "ライフ強化", "ライフが回復・増加する"),
+        ("guard", "防御強化", "爆弾から身を守る"),
+    ]
+    choice_keys = [pg.K_1, pg.K_2, pg.K_3]  # 選択に使うキー
+
+    def __init__(self):
+        self.upgrades = {key: Upgrade(key, name, desc) for key, name, desc in __class__.upgrade_info}
+        self.level = 1  # こうかとんのレベル
+        self.next_score = 50  # 次のレベルアップに必要なスコア
+        self.choices: list[Upgrade] = []  # 選択画面に表示している強化
+        self.selecting = False  # 選択画面を表示中かどうか
+        self.snapshot = None  # 選択画面の背景にする，一時停止したときのゲーム画面
+        self.font_l = pg.font.SysFont(JP_FONT, 60)
+        self.font_m = pg.font.SysFont(JP_FONT, 30)
+        self.font_s = pg.font.SysFont(JP_FONT, 22)
+
+    def get_level(self, key: str) -> int:
+        """
+        指定した強化の現在の段階（0～5）を返す
+        引数 key：強化の名前（"rapid"など）
+        戻り値：強化段階
+        """
+        return self.upgrades[key].level
+
+    def check(self, score: int, screen: pg.Surface) -> bool:
+        """
+        スコアがnext_score以上なら，レベルアップして選択画面を開始する
+        引数1 score：現在のスコア
+        引数2 screen：画面Surface（一時停止時の画面を保存するため）
+        戻り値：選択画面を開始したらTrue
+        """
+        if self.selecting or score < self.next_score:
+            return False
+        candidates = [upg for upg in self.upgrades.values() if not upg.is_max()]
+        if not candidates:  # すべての強化が最大段階なら，レベルアップしない
+            return False
+        self.level += 1
+        self.next_score += 50 + 30*self.level  # レベルが上がるほど，次のレベルアップに必要なスコアが増える
+        self.choices = random.sample(candidates, min(3, len(candidates)))
+        self.selecting = True
+        self.snapshot = screen.copy()
+        return True
+
+    def select(self, key: int) -> Upgrade | None:
+        """
+        押されたキーに対応する強化の段階を1上げ，選択画面を終了する
+        引数 key：押されたキー（pg.K_1など）
+        戻り値：選んだ強化（対応しないキーならNone）
+        """
+        if key not in __class__.choice_keys:
+            return None
+        idx = __class__.choice_keys.index(key)
+        if idx >= len(self.choices):
+            return None
+        upg = self.choices[idx]
+        upg.level += 1
+        self.selecting = False
+        self.choices = []
+        return upg
+
+    def draw_select(self, screen: pg.Surface):
+        """
+        一時停止したゲーム画面の上に，強化の選択画面を描画する
+        引数 screen：画面Surface
+        """
+        screen.blit(self.snapshot, [0, 0])
+        overlay = pg.Surface((WIDTH, HEIGHT))
+        overlay.set_alpha(160)  # 半透明の黒で暗くする
+        screen.blit(overlay, [0, 0])
+        title = self.font_l.render(f"LEVEL UP!  Lv.{self.level}", True, (255, 255, 0))
+        screen.blit(title, title.get_rect(center=(WIDTH//2, 110)))
+        card_w, card_h, gap = 300, 260, 40
+        left = (WIDTH - (card_w*3 + gap*2)) // 2
+        for i, upg in enumerate(self.choices):
+            card = pg.Rect(left + i*(card_w+gap), 200, card_w, card_h)
+            pg.draw.rect(screen, (40, 40, 80), card)
+            pg.draw.rect(screen, (255, 255, 255), card, 3)
+            lines = [
+                (self.font_m, f"[{i+1}] {upg.name}", (255, 255, 255)),
+                (self.font_m, f"Lv.{upg.level} → Lv.{upg.level+1}", (255, 200, 0)),
+                (self.font_s, upg.desc, (220, 220, 220)),
+            ]
+            for j, (font, text, color) in enumerate(lines):
+                txt = font.render(text, True, color)
+                screen.blit(txt, txt.get_rect(center=(card.centerx, card.top + 50 + j*60)))
+        guide = self.font_s.render("1，2，3キーで強化を選んでください", True, (255, 255, 255))
+        screen.blit(guide, guide.get_rect(center=(WIDTH//2, 520)))
+
+    def draw_status(self, screen: pg.Surface, score: int):
+        """
+        画面左上に，現在のレベルと次のレベルまでのスコアを表示する
+        引数1 screen：画面Surface
+        引数2 score：現在のスコア
+        """
+        rest = max(0, self.next_score - score)
+        txt = self.font_s.render(f"Lv.{self.level}  次のレベルまで {rest}", True, (0, 0, 0))
+        screen.blit(txt, [20, 20])
+
+
 def main():
     pg.display.set_caption("こうかとんサバイバー")
     screen = pg.display.set_mode((WIDTH, HEIGHT))
     bg_img = pg.image.load("fig/pg_bg.jpg")
     score = Score()
     life = Life(3)
+    levelup = LevelUp()
 
     bird = Bird(3, (WIDTH//2, HEIGHT//2))
     bombs = pg.sprite.Group()
@@ -402,6 +541,19 @@ def main():
     spawn_timer = 0  # 次の敵機出現までの経過フレーム数
     clock = pg.time.Clock()
     while True:
+        if levelup.selecting:
+            # 強化の選択中はゲームを一時停止し，1，2，3キーの入力だけを受け付ける
+            for event in pg.event.get():
+                if event.type == pg.QUIT:
+                    return 0
+                if event.type == pg.KEYDOWN:
+                    levelup.select(event.key)
+            if levelup.selecting:
+                levelup.draw_select(screen)
+                pg.display.update()
+            clock.tick(50)
+            continue
+
         key_lst = pg.key.get_pressed()
         for event in pg.event.get():
             if event.type == pg.QUIT:
@@ -463,6 +615,8 @@ def main():
         rand_atks.draw(screen)   
         score.update(screen)
         life.update(screen)
+        levelup.draw_status(screen, score.value)
+        levelup.check(score.value, screen)  # スコアが一定量を超えたらレベルアップ（次のフレームから選択画面）
         pg.display.update()
         tmr += 1
         clock.tick(50)
